@@ -52,6 +52,30 @@ Raw results: [`evaluation/results/latency_results.json`](evaluation/results/late
 
 Raw results: [`evaluation/results/map_results.json`](evaluation/results/map_results.json)
 
+## Screenshots
+
+### Detect Page
+Upload an image or video, pick a model and backend, and run live inference with bounding boxes and latency displayed.
+
+![Object Detection UI](Homepage1.png)
+
+### Benchmark Page
+Select model/backend combinations and run a multi-run latency benchmark in-browser.
+
+![Inference Benchmark UI](BenchmarkPage.png)
+
+### Results Page — Latency
+Pre-computed 100-run latency benchmarks showing mean latency (ms) and throughput (FPS) across all model/backend pairs.
+
+![Latency Charts](Result1.png)
+![Latency Table](Result2.png)
+
+### Results Page — Accuracy (mAP)
+AP@0.5:0.95 and AP@0.5 computed against pseudo-GT labels on 200 annotated traffic video frames.
+
+![mAP Charts](result3.png)
+![mAP Table](result4.png)
+
 ## Project Structure
 
 ```
