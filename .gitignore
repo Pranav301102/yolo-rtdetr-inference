@@ -12,13 +12,10 @@ rtdetr-l.pt
 models/weights/
 models/exported/
 
-# Data (large files, annotate locally)
-data/raw/
-data/frames/
-data/splits/
+# Data (large files and generated artifacts — never commit)
+data/
 
-# Evaluation outputs
-evaluation/results/
+# Evaluation plots (large generated images)
 evaluation/plots/
 
 # Env files

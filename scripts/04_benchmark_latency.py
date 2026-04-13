@@ -109,6 +109,34 @@ def infer_onnx(sess, blob: np.ndarray):
 infer_tensorrt = infer_onnx
 
 
+def get_torchscript_model(model_name: str):
+    key = f"ts_{model_name}"
+    if key not in _cache:
+        ts_path = ("models/exported/yolov8n.torchscript"
+                   if model_name == "yolov8n"
+                   else "models/exported/rtdetr-l.torchscript")
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        try:
+            m = torch.jit.load(ts_path, map_location=device)
+            m.eval()
+            dummy = torch.zeros(1, 3, INPUT_SIZE, INPUT_SIZE, device=device)
+            with torch.no_grad():
+                m(dummy)
+        except Exception:
+            device = torch.device("cpu")
+            m = torch.jit.load(ts_path, map_location=device)
+            m.eval()
+        _cache[key] = (m, device)
+    return _cache[key]
+
+
+def infer_torchscript(model_device, blob: np.ndarray):
+    model, device = model_device
+    tensor = torch.from_numpy(blob).to(device)
+    with torch.no_grad():
+        _ = model(tensor)
+
+
 # ---------------------------------------------------------------------------
 # Benchmarking with torch.cuda.Event timing
 # ---------------------------------------------------------------------------
@@ -155,7 +183,7 @@ def main():
     parser = argparse.ArgumentParser(description="Benchmark inference latency")
     parser.add_argument("--image", default=None, help="Test image (random blob if omitted)")
     parser.add_argument("--models", nargs="+", default=["yolov8n", "rtdetr-l"])
-    parser.add_argument("--backends", nargs="+", default=["pytorch", "onnx", "tensorrt"])
+    parser.add_argument("--backends", nargs="+", default=["pytorch", "onnx", "tensorrt", "torchscript"])
     parser.add_argument("--n-warmup", type=int, default=50)
     parser.add_argument("--n-runs", type=int, default=200)
     parser.add_argument("--output", default="evaluation/results/latency_results.json")
@@ -182,6 +210,9 @@ def main():
                 elif backend == "tensorrt":
                     sess = _get_ort_session(model_name, use_tensorrt=True)
                     stats = benchmark(infer_tensorrt, (sess, blob), args.n_warmup, args.n_runs)
+                elif backend == "torchscript":
+                    model_device = get_torchscript_model(model_name)
+                    stats = benchmark(infer_torchscript, (model_device, blob), args.n_warmup, args.n_runs)
                 else:
                     raise ValueError(f"Unknown backend: {backend}")
 
@@ -203,7 +234,7 @@ def main():
         baseline_key = f"{model_name}/pytorch"
         if baseline_key in all_results and "mean_ms" in all_results[baseline_key]:
             baseline_ms = all_results[baseline_key]["mean_ms"]
-            for acc in ["onnx", "tensorrt"]:
+            for acc in ["onnx", "tensorrt", "torchscript"]:
                 cmp_key = f"{model_name}/{acc}"
                 if cmp_key in all_results and "mean_ms" in all_results[cmp_key]:
                     speedup = baseline_ms / all_results[cmp_key]["mean_ms"]

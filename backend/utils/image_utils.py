@@ -112,11 +112,13 @@ def postprocess_rtdetr(outputs: list, conf_thresh: float,
       - Legacy:      two outputs — boxes [1,300,4] normalised cxcywh, scores [1,300,80].
     """
     if len(outputs) == 1:
-        # New single-tensor format: [1, 300, 84]
+        # Single-tensor format [1, 300, 84]:
+        #   [:,:,:4] = cx, cy, w, h  normalised to original image dimensions
+        #   [:,:,4:] = 80 class scores
         pred = outputs[0]
         if pred.ndim == 3:
             pred = pred[0]  # [300, 84]
-        boxes_norm = pred[:, :4]   # x1, y1, x2, y2 in [0,1]
+        boxes_norm = pred[:, :4]   # cx, cy, w, h in [0, 1]
         scores = pred[:, 4:]       # [300, 80]
         class_ids = np.argmax(scores, axis=1)
         confidences = scores[np.arange(len(scores)), class_ids]
@@ -128,10 +130,12 @@ def postprocess_rtdetr(outputs: list, conf_thresh: float,
         class_ids = class_ids[mask]
         confidences = confidences[mask]
 
-        x1 = boxes_norm[:, 0] * orig_w
-        y1 = boxes_norm[:, 1] * orig_h
-        x2 = boxes_norm[:, 2] * orig_w
-        y2 = boxes_norm[:, 3] * orig_h
+        cx, cy = boxes_norm[:, 0], boxes_norm[:, 1]
+        bw, bh = boxes_norm[:, 2], boxes_norm[:, 3]
+        x1 = (cx - bw / 2) * orig_w
+        y1 = (cy - bh / 2) * orig_h
+        x2 = (cx + bw / 2) * orig_w
+        y2 = (cy + bh / 2) * orig_h
     else:
         # Legacy two-tensor format: boxes [1,300,4] cxcywh, scores [1,300,80]
         boxes = outputs[0]

@@ -79,8 +79,9 @@ def postprocess_rtdetr_onnx(outputs: list, conf_thresh: float,
       - Legacy:      two outputs — boxes [1,300,4] cxcywh (normalised), scores [1,300,80]
     """
     if len(outputs) == 1:
-        pred = outputs[0][0]      # [300, 84]
-        boxes_norm = pred[:, :4]  # x1y1x2y2 normalised
+        # Single-tensor [1, 300, 84]: cx, cy, w, h (normalised to orig dims) + 80 scores
+        pred = outputs[0][0]  # [300, 84]
+        boxes_norm = pred[:, :4]
         scores = pred[:, 4:]
         class_ids = np.argmax(scores, axis=1)
         confidences = scores[np.arange(len(scores)), class_ids]
@@ -90,10 +91,12 @@ def postprocess_rtdetr_onnx(outputs: list, conf_thresh: float,
         boxes_norm = boxes_norm[mask]
         class_ids = class_ids[mask]
         confidences = confidences[mask]
-        x1 = boxes_norm[:, 0] * orig_w
-        y1 = boxes_norm[:, 1] * orig_h
-        bw = (boxes_norm[:, 2] - boxes_norm[:, 0]) * orig_w
-        bh = (boxes_norm[:, 3] - boxes_norm[:, 1]) * orig_h
+        cx, cy = boxes_norm[:, 0], boxes_norm[:, 1]
+        bw_n, bh_n = boxes_norm[:, 2], boxes_norm[:, 3]
+        x1 = (cx - bw_n / 2) * orig_w
+        y1 = (cy - bh_n / 2) * orig_h
+        bw = bw_n * orig_w
+        bh = bh_n * orig_h
     else:
         # Legacy two-tensor format
         boxes = outputs[0][0]   # [300, 4] cxcywh normalised
@@ -212,10 +215,50 @@ def _preprocess(img: np.ndarray, size: int = INPUT_SIZE) -> np.ndarray:
 # Evaluation
 # ---------------------------------------------------------------------------
 
+def run_torchscript(model_name: str, image_path: Path, conf: float, iou: float) -> list[dict]:
+    import torch
+    key = f"ts_{model_name}"
+    ts_path = ("models/exported/yolov8n.torchscript"
+               if model_name == "yolov8n"
+               else "models/exported/rtdetr-l.torchscript")
+
+    if key not in _model_cache:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        try:
+            m = torch.jit.load(ts_path, map_location=device)
+            m.eval()
+            dummy = torch.zeros(1, 3, INPUT_SIZE, INPUT_SIZE, device=device)
+            with torch.no_grad():
+                m(dummy)
+        except Exception:
+            device = torch.device("cpu")
+            m = torch.jit.load(ts_path, map_location=device)
+            m.eval()
+        _model_cache[key] = (m, device)
+
+    model, device = _model_cache[key]
+    img = cv2.imread(str(image_path))
+    orig_h, orig_w = img.shape[:2]
+    blob = _preprocess(img)
+    tensor = torch.from_numpy(blob).to(device)
+    with torch.no_grad():
+        raw = model(tensor)
+    if isinstance(raw, (list, tuple)):
+        outputs = [r.cpu().numpy() for r in raw]
+    else:
+        outputs = [raw.cpu().numpy()]
+
+    if model_name == "yolov8n":
+        return postprocess_yolov8_onnx(outputs, conf, iou, orig_w, orig_h)
+    else:
+        return postprocess_rtdetr_onnx(outputs, conf, orig_w, orig_h)
+
+
 INFERENCE_FNS = {
     "pytorch": run_pytorch,
     "onnx": run_onnx,
     "tensorrt": run_tensorrt,
+    "torchscript": run_torchscript,
 }
 
 
@@ -259,7 +302,7 @@ def main():
     parser.add_argument("--gt", default="data/annotations/instances_val.json")
     parser.add_argument("--images", default="data/frames")
     parser.add_argument("--models", nargs="+", default=["yolov8n", "rtdetr-l"])
-    parser.add_argument("--backends", nargs="+", default=["pytorch", "onnx", "tensorrt"])
+    parser.add_argument("--backends", nargs="+", default=["pytorch", "onnx", "tensorrt", "torchscript"])
     parser.add_argument("--conf", type=float, default=0.25)
     parser.add_argument("--iou", type=float, default=0.45)
     parser.add_argument("--output", default="evaluation/results/map_results.json")
