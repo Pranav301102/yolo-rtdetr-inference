@@ -1,0 +1,14 @@
+{
+  "yolov8n/pytorch": {
+    "error": "Torch not compiled with CUDA enabled"
+  },
+  "yolov8n/onnx": {
+    "mean_ms": 77.14076535999993,
+    "std_ms": 7.641146604946332,
+    "p50_ms": 76.14745799946832,
+    "p95_ms": 88.93600000046717,
+    "p99_ms": 98.80022824070704,
+    "fps": 12.963314472357224,
+    "n_runs": 100
+  }
+}
