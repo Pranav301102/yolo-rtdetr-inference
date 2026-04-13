@@ -104,34 +104,63 @@ def postprocess_yolov8(outputs: list, conf_thresh: float, iou_thresh: float,
 def postprocess_rtdetr(outputs: list, conf_thresh: float,
                         orig_w: int, orig_h: int) -> list[dict]:
     """
-    RT-DETR ONNX: boxes [1,300,4] normalized cxcywh, scores [1,300,80]
+    RT-DETR ONNX post-processing.
+
+    Supports both export formats from Ultralytics:
+      - New (>=8.3): single output [1, 300, 84] where [:,:,:4] = x1y1x2y2 (normalised)
+                     and [:,:,4:] = 80 class scores.
+      - Legacy:      two outputs — boxes [1,300,4] normalised cxcywh, scores [1,300,80].
     """
-    boxes = outputs[0]
-    scores = outputs[1]
-    if boxes.ndim == 3:
-        boxes, scores = boxes[0], scores[0]  # [300,4], [300,80]
+    if len(outputs) == 1:
+        # New single-tensor format: [1, 300, 84]
+        pred = outputs[0]
+        if pred.ndim == 3:
+            pred = pred[0]  # [300, 84]
+        boxes_norm = pred[:, :4]   # x1, y1, x2, y2 in [0,1]
+        scores = pred[:, 4:]       # [300, 80]
+        class_ids = np.argmax(scores, axis=1)
+        confidences = scores[np.arange(len(scores)), class_ids]
 
-    class_ids = np.argmax(scores, axis=1)
-    confidences = scores[np.arange(len(scores)), class_ids]
+        mask = confidences > conf_thresh
+        if not np.any(mask):
+            return []
+        boxes_norm = boxes_norm[mask]
+        class_ids = class_ids[mask]
+        confidences = confidences[mask]
 
-    mask = confidences > conf_thresh
-    if not np.any(mask):
-        return []
-    boxes, class_ids, confidences = boxes[mask], class_ids[mask], confidences[mask]
+        x1 = boxes_norm[:, 0] * orig_w
+        y1 = boxes_norm[:, 1] * orig_h
+        x2 = boxes_norm[:, 2] * orig_w
+        y2 = boxes_norm[:, 3] * orig_h
+    else:
+        # Legacy two-tensor format: boxes [1,300,4] cxcywh, scores [1,300,80]
+        boxes = outputs[0]
+        scores = outputs[1]
+        if boxes.ndim == 3:
+            boxes, scores = boxes[0], scores[0]
 
-    cx, cy, w, h = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
-    x1 = (cx - w / 2) * orig_w
-    y1 = (cy - h / 2) * orig_h
-    bw = w * orig_w
-    bh = h * orig_h
+        class_ids = np.argmax(scores, axis=1)
+        confidences = scores[np.arange(len(scores)), class_ids]
+
+        mask = confidences > conf_thresh
+        if not np.any(mask):
+            return []
+        boxes = boxes[mask]
+        class_ids = class_ids[mask]
+        confidences = confidences[mask]
+
+        cx, cy, w, h = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
+        x1 = (cx - w / 2) * orig_w
+        y1 = (cy - h / 2) * orig_h
+        x2 = x1 + w * orig_w
+        y2 = y1 + h * orig_h
 
     results = []
-    for i in range(len(boxes)):
-        rx1, ry1 = float(x1[i]), float(y1[i])
-        rw, rh = float(bw[i]), float(bh[i])
+    for i in range(len(confidences)):
+        rx1, ry1, rx2, ry2 = float(x1[i]), float(y1[i]), float(x2[i]), float(y2[i])
         results.append({
-            "x1": rx1, "y1": ry1, "x2": rx1 + rw, "y2": ry1 + rh,
-            "width": rw, "height": rh,
+            "x1": rx1, "y1": ry1, "x2": rx2, "y2": ry2,
+            "width": rx2 - rx1, "height": ry2 - ry1,
             "confidence": float(confidences[i]),
             "class_id": int(class_ids[i]),
             "class_name": class_name(int(class_ids[i])),

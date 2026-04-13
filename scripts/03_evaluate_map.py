@@ -15,7 +15,7 @@ Usage:
 """
 import argparse
 import json
-import time
+import os
 from pathlib import Path
 
 import cv2
@@ -23,30 +23,35 @@ import numpy as np
 from pycocotools.coco import COCO
 from pycocotools.cocoeval import COCOeval
 
+# Add PyTorch CUDA DLLs to PATH so onnxruntime-gpu can find cuBLAS/cuDNN on Windows.
+try:
+    import torch
+    _torch_lib = os.path.join(os.path.dirname(torch.__file__), "lib")
+    if _torch_lib not in os.environ.get("PATH", ""):
+        os.environ["PATH"] = _torch_lib + os.pathsep + os.environ.get("PATH", "")
+except ImportError:
+    pass
+
+INPUT_SIZE = 640
+
 # ---------------------------------------------------------------------------
 # Postprocessing helpers
 # ---------------------------------------------------------------------------
 
 def postprocess_yolov8_onnx(outputs: list, conf_thresh: float, iou_thresh: float,
                               orig_w: int, orig_h: int) -> list[dict]:
-    """
-    YOLOv8 ONNX raw output: [1, 84, 8400]
-    Rows 0-3: cx, cy, w, h (normalized to input size 640x640)
-    Rows 4-83: class scores
-    Returns list of {bbox:[x1,y1,w,h], score, class_id} in original image coords.
-    """
     pred = outputs[0][0]  # [84, 8400]
     cx, cy, w, h = pred[0], pred[1], pred[2], pred[3]
-    class_scores = pred[4:]  # [80, 8400]
+    class_scores = pred[4:]
     class_ids = np.argmax(class_scores, axis=0)
     confidences = class_scores[class_ids, np.arange(class_scores.shape[1])]
 
     mask = confidences > conf_thresh
+    if not np.any(mask):
+        return []
     cx, cy, w, h = cx[mask], cy[mask], w[mask], h[mask]
     confidences, class_ids = confidences[mask], class_ids[mask]
 
-    # Convert normalized [0,1] relative to 640x640 → pixel coords relative to 640x640
-    INPUT_SIZE = 640
     scale_x = orig_w / INPUT_SIZE
     scale_y = orig_h / INPUT_SIZE
     x1 = (cx - w / 2) * scale_x
@@ -54,55 +59,99 @@ def postprocess_yolov8_onnx(outputs: list, conf_thresh: float, iou_thresh: float
     bw = w * scale_x
     bh = h * scale_y
 
-    # Apply NMS
     boxes_cv = np.stack([x1, y1, bw, bh], axis=1).tolist()
-    scores_cv = confidences.tolist()
-    indices = cv2.dnn.NMSBoxes(boxes_cv, scores_cv, conf_thresh, iou_thresh)
+    indices = cv2.dnn.NMSBoxes(boxes_cv, confidences.tolist(), conf_thresh, iou_thresh)
     if len(indices) == 0:
         return []
-    indices = indices.flatten()
-    results = []
-    for i in indices:
-        results.append({
-            "bbox": [float(x1[i]), float(y1[i]), float(bw[i]), float(bh[i])],
-            "score": float(confidences[i]),
-            "class_id": int(class_ids[i]),
-        })
-    return results
+    indices = np.array(indices).flatten()
+    return [{
+        "bbox": [float(x1[i]), float(y1[i]), float(bw[i]), float(bh[i])],
+        "score": float(confidences[i]),
+        "class_id": int(class_ids[i]),
+    } for i in indices]
 
 
 def postprocess_rtdetr_onnx(outputs: list, conf_thresh: float,
                               orig_w: int, orig_h: int) -> list[dict]:
     """
-    RT-DETR ONNX output: boxes [1,300,4] (cx,cy,w,h normalized), scores [1,300,80]
+    Handles both Ultralytics RT-DETR ONNX formats:
+      - New (>=8.3): single output [1, 300, 84] — x1y1x2y2 (normalised) + 80 class scores
+      - Legacy:      two outputs — boxes [1,300,4] cxcywh (normalised), scores [1,300,80]
     """
-    boxes = outputs[0][0]   # [300, 4] normalized cxcywh
-    scores = outputs[1][0]  # [300, 80]
-    class_ids = np.argmax(scores, axis=1)
-    confidences = scores[np.arange(len(scores)), class_ids]
+    if len(outputs) == 1:
+        pred = outputs[0][0]      # [300, 84]
+        boxes_norm = pred[:, :4]  # x1y1x2y2 normalised
+        scores = pred[:, 4:]
+        class_ids = np.argmax(scores, axis=1)
+        confidences = scores[np.arange(len(scores)), class_ids]
+        mask = confidences > conf_thresh
+        if not np.any(mask):
+            return []
+        boxes_norm = boxes_norm[mask]
+        class_ids = class_ids[mask]
+        confidences = confidences[mask]
+        x1 = boxes_norm[:, 0] * orig_w
+        y1 = boxes_norm[:, 1] * orig_h
+        bw = (boxes_norm[:, 2] - boxes_norm[:, 0]) * orig_w
+        bh = (boxes_norm[:, 3] - boxes_norm[:, 1]) * orig_h
+    else:
+        # Legacy two-tensor format
+        boxes = outputs[0][0]   # [300, 4] cxcywh normalised
+        scores = outputs[1][0]  # [300, 80]
+        class_ids = np.argmax(scores, axis=1)
+        confidences = scores[np.arange(len(scores)), class_ids]
+        mask = confidences > conf_thresh
+        if not np.any(mask):
+            return []
+        boxes = boxes[mask]
+        class_ids = class_ids[mask]
+        confidences = confidences[mask]
+        cx, cy, w, h = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
+        x1 = (cx - w / 2) * orig_w
+        y1 = (cy - h / 2) * orig_h
+        bw = w * orig_w
+        bh = h * orig_h
 
-    mask = confidences > conf_thresh
-    boxes, class_ids, confidences = boxes[mask], class_ids[mask], confidences[mask]
-
-    cx, cy, w, h = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
-    x1 = (cx - w / 2) * orig_w
-    y1 = (cy - h / 2) * orig_h
-    bw = w * orig_w
-    bh = h * orig_h
-
-    results = []
-    for i in range(len(boxes)):
-        results.append({
-            "bbox": [float(x1[i]), float(y1[i]), float(bw[i]), float(bh[i])],
-            "score": float(confidences[i]),
-            "class_id": int(class_ids[i]),
-        })
-    return results
+    return [{
+        "bbox": [float(x1[i]), float(y1[i]), float(bw[i]), float(bh[i])],
+        "score": float(confidences[i]),
+        "class_id": int(class_ids[i]),
+    } for i in range(len(confidences))]
 
 
 # ---------------------------------------------------------------------------
 # Inference wrappers
 # ---------------------------------------------------------------------------
+
+def _get_ort_session(onnx_path: str, use_tensorrt: bool = False):
+    import onnxruntime as ort
+    if use_tensorrt:
+        cache_dir = str(Path(onnx_path).parent / "trt_cache")
+        Path(cache_dir).mkdir(parents=True, exist_ok=True)
+        providers = [
+            ("TensorrtExecutionProvider", {
+                "device_id": 0,
+                "trt_max_workspace_size": 4 * 1024 * 1024 * 1024,
+                "trt_fp16_enable": True,
+                "trt_engine_cache_enable": True,
+                "trt_engine_cache_path": cache_dir,
+            }),
+            "CUDAExecutionProvider",
+            "CPUExecutionProvider",
+        ]
+    else:
+        providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    return ort.InferenceSession(onnx_path, providers=providers)
+
+
+_model_cache: dict = {}
+
+
+def _get_model_cache(key: str, factory):
+    if key not in _model_cache:
+        _model_cache[key] = factory()
+    return _model_cache[key]
+
 
 def run_pytorch(model_name: str, image_path: Path, conf: float, iou: float) -> list[dict]:
     from ultralytics import YOLO, RTDETR
@@ -112,8 +161,6 @@ def run_pytorch(model_name: str, image_path: Path, conf: float, iou: float) -> l
         model = _get_model_cache(model_name, lambda: RTDETR("models/weights/rtdetr-l.pt"))
 
     result = model.predict(str(image_path), conf=conf, iou=iou, verbose=False)[0]
-    img = cv2.imread(str(image_path))
-    orig_h, orig_w = img.shape[:2]
     detections = []
     if result.boxes is not None:
         for box in result.boxes:
@@ -126,17 +173,18 @@ def run_pytorch(model_name: str, image_path: Path, conf: float, iou: float) -> l
     return detections
 
 
-def run_onnx(model_name: str, image_path: Path, conf: float, iou: float) -> list[dict]:
-    import onnxruntime as ort
-    onnx_file = "models/exported/yolov8n.onnx" if model_name == "yolov8n" else "models/exported/rtdetr-l.onnx"
-    sess = _get_model_cache(f"onnx_{model_name}", lambda: ort.InferenceSession(
-        onnx_file, providers=["CUDAExecutionProvider", "CPUExecutionProvider"]
-    ))
+def _run_ort(model_name: str, image_path: Path, conf: float, iou: float,
+             use_tensorrt: bool) -> list[dict]:
+    onnx_file = ("models/exported/yolov8n.onnx"
+                 if model_name == "yolov8n"
+                 else "models/exported/rtdetr-l.onnx")
+    key = f"{'trt' if use_tensorrt else 'onnx'}_{model_name}"
+    sess = _get_model_cache(key, lambda: _get_ort_session(onnx_file, use_tensorrt))
+
     img = cv2.imread(str(image_path))
     orig_h, orig_w = img.shape[:2]
     blob = _preprocess(img)
-    input_name = sess.get_inputs()[0].name
-    outputs = sess.run(None, {input_name: blob})
+    outputs = sess.run(None, {sess.get_inputs()[0].name: blob})
 
     if model_name == "yolov8n":
         return postprocess_yolov8_onnx(outputs, conf, iou, orig_w, orig_h)
@@ -144,87 +192,24 @@ def run_onnx(model_name: str, image_path: Path, conf: float, iou: float) -> list
         return postprocess_rtdetr_onnx(outputs, conf, orig_w, orig_h)
 
 
+def run_onnx(model_name: str, image_path: Path, conf: float, iou: float) -> list[dict]:
+    return _run_ort(model_name, image_path, conf, iou, use_tensorrt=False)
+
+
 def run_tensorrt(model_name: str, image_path: Path, conf: float, iou: float) -> list[dict]:
-    import tensorrt as trt
-    import pycuda.driver as cuda
-    import pycuda.autoinit  # noqa
-
-    engine_file = ("models/exported/yolov8n_fp16.engine"
-                   if model_name == "yolov8n"
-                   else "models/exported/rtdetr-l_fp16.engine")
-
-    trt_ctx = _get_model_cache(f"trt_{model_name}", lambda: _load_trt_engine(engine_file))
-    engine, context, bindings, host_inputs, host_outputs, stream = trt_ctx
-
-    img = cv2.imread(str(image_path))
-    orig_h, orig_w = img.shape[:2]
-    blob = _preprocess(img)
-
-    np.copyto(host_inputs[0], blob.ravel())
-    cuda.memcpy_htod_async(bindings[0], host_inputs[0], stream)
-    context.execute_async_v2(bindings=list(bindings), stream_handle=stream.handle)
-    cuda.memcpy_dtoh_async(host_outputs[0], bindings[1], stream)
-    stream.synchronize()
-
-    raw = host_outputs[0].reshape(engine.get_binding_shape(1))
-    if model_name == "yolov8n":
-        return postprocess_yolov8_onnx([raw[np.newaxis]], conf, iou, orig_w, orig_h)
-    else:
-        # RT-DETR TRT has two outputs; need second output too
-        cuda.memcpy_dtoh_async(host_outputs[1], bindings[2], stream)
-        stream.synchronize()
-        raw2 = host_outputs[1].reshape(engine.get_binding_shape(2))
-        return postprocess_rtdetr_onnx([raw[np.newaxis], raw2[np.newaxis]], conf, orig_w, orig_h)
+    return _run_ort(model_name, image_path, conf, iou, use_tensorrt=True)
 
 
-# ---------------------------------------------------------------------------
-# Utilities
-# ---------------------------------------------------------------------------
-
-_model_cache: dict = {}
-
-
-def _get_model_cache(key: str, factory):
-    if key not in _model_cache:
-        _model_cache[key] = factory()
-    return _model_cache[key]
-
-
-def _preprocess(img: np.ndarray, size: int = 640) -> np.ndarray:
+def _preprocess(img: np.ndarray, size: int = INPUT_SIZE) -> np.ndarray:
     img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
     img_resized = cv2.resize(img_rgb, (size, size))
     blob = img_resized.astype(np.float32) / 255.0
-    blob = np.transpose(blob, (2, 0, 1))[np.newaxis]  # [1,3,H,W]
+    blob = np.transpose(blob, (2, 0, 1))[np.newaxis]
     return np.ascontiguousarray(blob)
 
 
-def _load_trt_engine(engine_path: str):
-    import tensorrt as trt
-    import pycuda.driver as cuda
-
-    TRT_LOGGER = trt.Logger(trt.Logger.WARNING)
-    with open(engine_path, "rb") as f, trt.Runtime(TRT_LOGGER) as runtime:
-        engine = runtime.deserialize_cuda_engine(f.read())
-    context = engine.create_execution_context()
-    stream = cuda.Stream()
-
-    bindings, host_inputs, host_outputs = [], [], []
-    for i in range(engine.num_bindings):
-        shape = tuple(engine.get_binding_shape(i))
-        dtype = trt.nptype(engine.get_binding_dtype(i))
-        nbytes = int(np.prod(shape)) * np.dtype(dtype).itemsize
-        dev_mem = cuda.mem_alloc(nbytes)
-        bindings.append(int(dev_mem))
-        host_mem = cuda.pagelocked_empty(shape, dtype)
-        if engine.binding_is_input(i):
-            host_inputs.append(host_mem)
-        else:
-            host_outputs.append(host_mem)
-    return engine, context, bindings, host_inputs, host_outputs, stream
-
-
 # ---------------------------------------------------------------------------
-# Main evaluation loop
+# Evaluation
 # ---------------------------------------------------------------------------
 
 INFERENCE_FNS = {
@@ -245,16 +230,12 @@ def evaluate(gt_path: str, images_dir: str, model_name: str, backend: str,
         image_path = Path(images_dir) / img_info["file_name"]
         if not image_path.exists():
             continue
-
-        inference_fn = INFERENCE_FNS[backend]
-        detections = inference_fn(model_name, image_path, conf, iou)
-
+        detections = INFERENCE_FNS[backend](model_name, image_path, conf, iou)
         for det in detections:
-            # COCO result format: category_id is 1-indexed
             results.append({
                 "image_id": img_id,
-                "category_id": det["class_id"] + 1,
-                "bbox": det["bbox"],   # [x, y, w, h] absolute pixels
+                "category_id": det["class_id"] + 1,  # COCO is 1-indexed
+                "bbox": det["bbox"],
                 "score": det["score"],
             })
 
@@ -267,7 +248,6 @@ def evaluate(gt_path: str, images_dir: str, model_name: str, backend: str,
     evaluator.evaluate()
     evaluator.accumulate()
     evaluator.summarize()
-
     return {
         "AP50_95": float(evaluator.stats[0]),
         "AP50": float(evaluator.stats[1]),
@@ -276,10 +256,8 @@ def evaluate(gt_path: str, images_dir: str, model_name: str, backend: str,
 
 def main():
     parser = argparse.ArgumentParser(description="Evaluate mAP across model/backend combinations")
-    parser.add_argument("--gt", default="data/annotations/instances_val.json",
-                        help="Ground-truth COCO annotation JSON")
-    parser.add_argument("--images", default="data/frames",
-                        help="Directory containing val images")
+    parser.add_argument("--gt", default="data/annotations/instances_val.json")
+    parser.add_argument("--images", default="data/frames")
     parser.add_argument("--models", nargs="+", default=["yolov8n", "rtdetr-l"])
     parser.add_argument("--backends", nargs="+", default=["pytorch", "onnx", "tensorrt"])
     parser.add_argument("--conf", type=float, default=0.25)

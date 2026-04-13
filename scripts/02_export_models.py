@@ -1,19 +1,32 @@
 """
 02_export_models.py
-Export YOLOv8n and RT-DETR-L from PyTorch → ONNX → TensorRT FP16.
+Export YOLOv8n and RT-DETR-L from PyTorch → ONNX.
 
-Requirements (cloud GPU):
-    pip install ultralytics onnx onnxruntime-gpu tensorrt pycuda
+TensorRT acceleration is handled at inference time via ONNX Runtime's
+TensorrtExecutionProvider (FP16), which compiles and caches engines automatically.
+No separate trtexec installation required.
+
+Requirements:
+    pip install ultralytics onnx onnxruntime-gpu
 
 Usage:
-    python scripts/02_export_models.py [--models yolov8n rtdetr-l] [--skip-tensorrt]
+    python scripts/02_export_models.py [--models yolov8n rtdetr-l]
 """
 import argparse
-import subprocess
-import sys
+import os
+import shutil
 from pathlib import Path
 
 import numpy as np
+
+# Add PyTorch CUDA DLLs to PATH so onnxruntime-gpu can find cuBLAS/cuDNN on Windows.
+try:
+    import torch
+    _torch_lib = os.path.join(os.path.dirname(torch.__file__), "lib")
+    if _torch_lib not in os.environ.get("PATH", ""):
+        os.environ["PATH"] = _torch_lib + os.pathsep + os.environ.get("PATH", "")
+except ImportError:
+    pass
 
 WEIGHTS_DIR = Path("models/weights")
 EXPORTED_DIR = Path("models/exported")
@@ -28,13 +41,13 @@ OPSET = 17
 def _check_gpu():
     import torch
     if not torch.cuda.is_available():
-        print("WARNING: CUDA not available. TensorRT export will be skipped.")
+        print("WARNING: CUDA not available. ONNX Runtime will use CPU.")
         return False
     print(f"GPU: {torch.cuda.get_device_name(0)}  CUDA {torch.version.cuda}")
     return True
 
 
-def _verify_onnx(onnx_path: Path, input_name: str, input_shape: tuple) -> bool:
+def _verify_onnx(onnx_path: Path) -> bool:
     import onnx
     import onnxruntime as ort
 
@@ -44,157 +57,85 @@ def _verify_onnx(onnx_path: Path, input_name: str, input_shape: tuple) -> bool:
 
     providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
     sess = ort.InferenceSession(str(onnx_path), providers=providers)
-    dummy = np.random.rand(*input_shape).astype(np.float32)
+    input_name = sess.get_inputs()[0].name
+    dummy = np.random.rand(1, 3, INPUT_SIZE, INPUT_SIZE).astype(np.float32)
     outputs = sess.run(None, {input_name: dummy})
     print(f"  ONNX outputs: {[o.shape for o in outputs]}")
+    print(f"  Active providers: {sess.get_providers()}")
     return True
 
 
-def _build_tensorrt(onnx_path: Path, engine_path: Path, fp16: bool = True, workspace_mb: int = 4096):
-    """Build TensorRT engine via trtexec subprocess."""
-    engine_path.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        "trtexec",
-        f"--onnx={onnx_path}",
-        f"--saveEngine={engine_path}",
-        f"--workspace={workspace_mb}",
-        "--iterations=50",
-        "--avgRuns=10",
-    ]
-    if fp16:
-        cmd.append("--fp16")
-    print(f"  Building TensorRT engine: {engine_path.name}")
-    print(f"  Command: {' '.join(cmd)}")
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        print("trtexec stdout:", result.stdout[-2000:])
-        print("trtexec stderr:", result.stderr[-2000:])
-        raise RuntimeError(f"trtexec failed for {onnx_path}")
-    print(f"  Engine saved: {engine_path}")
-
-
-def _verify_tensorrt(engine_path: Path, input_shape: tuple) -> bool:
-    """Load TensorRT engine and run one forward pass."""
-    try:
-        import tensorrt as trt
-        import pycuda.driver as cuda
-        import pycuda.autoinit  # noqa: F401
-
-        TRT_LOGGER = trt.Logger(trt.Logger.WARNING)
-        with open(engine_path, "rb") as f, trt.Runtime(TRT_LOGGER) as runtime:
-            engine = runtime.deserialize_cuda_engine(f.read())
-
-        context = engine.create_execution_context()
-        # Allocate host/device buffers for first input/output binding
-        bindings = []
-        for i in range(engine.num_bindings):
-            shape = tuple(engine.get_binding_shape(i))
-            dtype = trt.nptype(engine.get_binding_dtype(i))
-            nbytes = int(np.prod(shape)) * np.dtype(dtype).itemsize
-            dev_mem = cuda.mem_alloc(nbytes)
-            bindings.append(int(dev_mem))
-
-        dummy = np.random.rand(*input_shape).astype(np.float32)
-        cuda.memcpy_htod(bindings[0], dummy)
-        context.execute_v2(bindings)
-        print(f"  TensorRT engine verified: {engine_path.name}")
-        return True
-    except Exception as e:
-        print(f"  WARNING: TensorRT verification failed: {e}")
-        return False
+def _export_onnx(model, onnx_path: Path) -> Path:
+    """Export a model to ONNX and return the actual output path."""
+    exported = model.export(
+        format="onnx",
+        imgsz=INPUT_SIZE,
+        opset=OPSET,
+        simplify=True,
+        half=False,
+        dynamic=False,
+    )
+    exported_path = Path(str(exported))
+    if exported_path.resolve() != onnx_path.resolve():
+        exported_path.rename(onnx_path)
+    return onnx_path
 
 
 # ---------------------------------------------------------------------------
 # Model-specific export functions
 # ---------------------------------------------------------------------------
 
-def export_yolov8n(skip_tensorrt: bool):
+def export_yolov8n():
     from ultralytics import YOLO
 
     WEIGHTS_DIR.mkdir(parents=True, exist_ok=True)
     EXPORTED_DIR.mkdir(parents=True, exist_ok=True)
 
     print("\n=== YOLOv8n ===")
-    model = YOLO("yolov8n.pt")  # downloads automatically
-    # Copy weights to our directory
-    import shutil
+    model = YOLO("yolov8n.pt")  # auto-downloads to cwd
+
     src = Path("yolov8n.pt")
     dst = WEIGHTS_DIR / "yolov8n.pt"
     if src.exists() and not dst.exists():
         shutil.copy(src, dst)
+    elif dst.exists():
+        print(f"  Weights already at {dst}")
 
-    # Export ONNX
     onnx_path = EXPORTED_DIR / "yolov8n.onnx"
-    print("  Exporting to ONNX...")
-    model.export(
-        format="onnx",
-        imgsz=INPUT_SIZE,
-        opset=OPSET,
-        simplify=True,
-        half=False,
-        dynamic=False,
-    )
-    # Ultralytics saves next to .pt; move it
-    generated = Path("yolov8n.onnx")
-    if generated.exists():
-        generated.rename(onnx_path)
-    elif not onnx_path.exists():
-        onnx_path = Path("yolov8n.onnx")  # fallback
+    if not onnx_path.exists():
+        print("  Exporting to ONNX...")
+        _export_onnx(model, onnx_path)
+    else:
+        print(f"  ONNX already exists: {onnx_path}")
 
-    # ONNX output for YOLOv8 is [1, 84, 8400] — raw anchors, needs NMS
-    import onnxruntime as ort
-    sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
-    input_name = sess.get_inputs()[0].name
-    _verify_onnx(onnx_path, input_name, (1, 3, INPUT_SIZE, INPUT_SIZE))
-
-    # Export TensorRT
-    if not skip_tensorrt:
-        engine_path = EXPORTED_DIR / "yolov8n_fp16.engine"
-        _build_tensorrt(onnx_path, engine_path, fp16=True)
-        _verify_tensorrt(engine_path, (1, 3, INPUT_SIZE, INPUT_SIZE))
-
+    _verify_onnx(onnx_path)
     print("  YOLOv8n export complete.")
 
 
-def export_rtdetr(skip_tensorrt: bool):
+def export_rtdetr():
     from ultralytics import RTDETR
 
     WEIGHTS_DIR.mkdir(parents=True, exist_ok=True)
     EXPORTED_DIR.mkdir(parents=True, exist_ok=True)
 
     print("\n=== RT-DETR-L ===")
-    model = RTDETR("rtdetr-l.pt")  # downloads automatically
-    import shutil
+    model = RTDETR("rtdetr-l.pt")  # auto-downloads
+
     src = Path("rtdetr-l.pt")
     dst = WEIGHTS_DIR / "rtdetr-l.pt"
     if src.exists() and not dst.exists():
         shutil.copy(src, dst)
+    elif dst.exists():
+        print(f"  Weights already at {dst}")
 
     onnx_path = EXPORTED_DIR / "rtdetr-l.onnx"
-    print("  Exporting to ONNX...")
-    model.export(
-        format="onnx",
-        imgsz=INPUT_SIZE,
-        opset=OPSET,
-        simplify=True,
-        half=False,
-        dynamic=False,
-    )
-    generated = Path("rtdetr-l.onnx")
-    if generated.exists():
-        generated.rename(onnx_path)
+    if not onnx_path.exists():
+        print("  Exporting to ONNX...")
+        _export_onnx(model, onnx_path)
+    else:
+        print(f"  ONNX already exists: {onnx_path}")
 
-    # RT-DETR ONNX outputs are pre-decoded: boxes [1,300,4] + scores [1,300,80]
-    import onnxruntime as ort
-    sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
-    input_name = sess.get_inputs()[0].name
-    _verify_onnx(onnx_path, input_name, (1, 3, INPUT_SIZE, INPUT_SIZE))
-
-    if not skip_tensorrt:
-        engine_path = EXPORTED_DIR / "rtdetr-l_fp16.engine"
-        _build_tensorrt(onnx_path, engine_path, fp16=True)
-        _verify_tensorrt(engine_path, (1, 3, INPUT_SIZE, INPUT_SIZE))
-
+    _verify_onnx(onnx_path)
     print("  RT-DETR-L export complete.")
 
 
@@ -203,24 +144,25 @@ def export_rtdetr(skip_tensorrt: bool):
 # ---------------------------------------------------------------------------
 
 def main():
-    parser = argparse.ArgumentParser(description="Export detection models to ONNX and TensorRT")
+    parser = argparse.ArgumentParser(
+        description="Export YOLOv8n / RT-DETR-L to ONNX for GPU inference"
+    )
     parser.add_argument("--models", nargs="+", default=["yolov8n", "rtdetr-l"],
-                        choices=["yolov8n", "rtdetr-l"], help="Which models to export")
-    parser.add_argument("--skip-tensorrt", action="store_true",
-                        help="Skip TensorRT engine build (ONNX only)")
+                        choices=["yolov8n", "rtdetr-l"])
     args = parser.parse_args()
 
-    has_gpu = _check_gpu()
-    if not has_gpu:
-        args.skip_tensorrt = True
+    _check_gpu()
 
     if "yolov8n" in args.models:
-        export_yolov8n(args.skip_tensorrt)
+        export_yolov8n()
     if "rtdetr-l" in args.models:
-        export_rtdetr(args.skip_tensorrt)
+        export_rtdetr()
 
     print("\nAll exports complete.")
-    print(f"Artifacts in: {EXPORTED_DIR.resolve()}")
+    print(f"ONNX artifacts: {EXPORTED_DIR.resolve()}")
+    print("\nNote: TensorRT engines will be compiled and cached automatically")
+    print(f"on first inference run via ORT TensorrtExecutionProvider.")
+    print(f"Cache location: {(EXPORTED_DIR / 'trt_cache').resolve()}")
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ import FileUpload from "@/components/FileUpload";
 import BenchmarkChart from "@/components/BenchmarkChart";
 
 const ALL_MODELS = ["yolov8n", "rtdetr-l"];
-const ALL_BACKENDS = ["pytorch", "onnx", "tensorrt"];
+const ALL_BACKENDS = ["pytorch", "onnx", "tensorrt", "torchscript"];
 
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {

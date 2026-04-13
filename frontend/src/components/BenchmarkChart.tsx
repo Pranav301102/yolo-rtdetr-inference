@@ -15,6 +15,7 @@ const BACKEND_COLORS: Record<string, string> = {
   pytorch: "#6366f1",
   onnx: "#f59e0b",
   tensorrt: "#10b981",
+  torchscript: "#ef4444",
 };
 
 interface Props {

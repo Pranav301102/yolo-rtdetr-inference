@@ -81,7 +81,7 @@ export default function Home() {
         <h2 className="text-sm font-semibold text-gray-700">2. Configure</h2>
         <ModelSelector
           models={uniqueModels.length > 0 ? uniqueModels : ["yolov8n", "rtdetr-l"]}
-          backends={uniqueBackends.length > 0 ? uniqueBackends : ["pytorch", "onnx", "tensorrt"]}
+          backends={uniqueBackends.length > 0 ? uniqueBackends : ["pytorch", "onnx", "tensorrt", "torchscript"]}
           selectedModel={selectedModel}
           selectedBackend={selectedBackend}
           onModelChange={setSelectedModel}

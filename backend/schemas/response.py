@@ -16,7 +16,7 @@ class BoundingBox(BaseModel):
 
 class DetectionResponse(BaseModel):
     model_id: str
-    backend: Literal["pytorch", "onnx", "tensorrt"]
+    backend: Literal["pytorch", "onnx", "tensorrt", "torchscript"]
     detections: list[BoundingBox]
     inference_time_ms: float
     preprocess_time_ms: float

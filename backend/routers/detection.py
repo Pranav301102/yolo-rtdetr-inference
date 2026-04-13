@@ -1,9 +1,13 @@
 import base64
+import logging
 import time
+import traceback
 from typing import Annotated
 
 import numpy as np
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+
+logger = logging.getLogger(__name__)
 
 from backend.schemas.request import BenchmarkRequest
 from backend.schemas.response import (
@@ -51,7 +55,11 @@ async def detect_image(
     orig_h, orig_w = img.shape[:2]
     blob, _, _ = preprocess(img)
 
-    detections, inf_ms, pre_ms, post_ms = engine.predict(blob, orig_w, orig_h, confidence, iou)
+    try:
+        detections, inf_ms, pre_ms, post_ms = engine.predict(blob, orig_w, orig_h, confidence, iou)
+    except Exception as exc:
+        logger.error("Inference failed for %s/%s: %s", model_id, backend, traceback.format_exc())
+        raise HTTPException(status_code=500, detail=str(exc))
 
     return DetectionResponse(
         model_id=model_id,
