@@ -1,0 +1,45 @@
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Model weights and engines (large binary files)
+models/weights/*.pt
+models/weights/*.pth
+models/exported/*.onnx
+models/exported/*.engine
+models/exported/*.trt
+
+# Data (videos, frames, annotations are local)
+data/raw/
+data/frames/
+data/splits/
+
+# Evaluation outputs
+evaluation/results/
+evaluation/plots/
+
+# Env
+.env
+.env.local
+
+# Logs
+*.log
+uvicorn.log
+
+# macOS
+.DS_Store
+
+# Jupyter
+.ipynb_checkpoints/
+notebooks/.ipynb_checkpoints/

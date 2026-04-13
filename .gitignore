@@ -1,3 +1,40 @@
-/.claude
-/.venv
-/yolov8n.pt
+# Virtual environment
+.venv/
+venv/
+
+# Downloaded weights (re-downloadable)
+yolov8n.pt
+rtdetr-l.pt
+*.pt
+*.pth
+
+# Model exports (generated artifacts)
+models/weights/
+models/exported/
+
+# Data (large files, annotate locally)
+data/raw/
+data/frames/
+data/splits/
+
+# Evaluation outputs
+evaluation/results/
+evaluation/plots/
+
+# Env files
+.env
+.env.local
+
+# Claude
+.claude/
+
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Logs
+*.log
